@@ -1,4 +1,4 @@
-# G.Foisy_Web-Interface
+# G.Foisy_Web-Interface (Experimental -- Need to be updated have add New EXT2 File system not complete but habe been able to export as .img n mount in Real ubuntu filesystem as drive :D)
 
 **Guil-OS Web v0.1** | Experimental browser-based operating environment | *Un noyau minuscule. Un état vivant. Aucune sauvegarde imposée.*
 
