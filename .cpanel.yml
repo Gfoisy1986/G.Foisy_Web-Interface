@@ -1,0 +1,5 @@
+---
+deployment:
+  tasks:
+    - export DEPLOYPATH=/home/foisygui/public_html/guil-os/
+    - /bin/cp -R images $DEPLOYPATH
