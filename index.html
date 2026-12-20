@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Guil-OS Web v0.2 — Evented VFS + IndexedDB</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --border: #243044;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #7aa2f7;
+      --green: #9ece6a;
+      --yellow: #e0af68;
+      --red: #f7768e;
+      --purple: #bb9af7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .main {
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }
+    header {
+      padding: 10px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+    }
+    header .badge {
+      color: var(--green);
+      font-size: 12px;
+    }
+    #terminal {
+      flex: 1;
+      padding: 14px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 13px;
+      line-height: 1.45;
+      outline: none;
+    }
+    .input-bar {
+      display: flex;
+      align-items: center;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      gap: 8px;
+    }
+    .prompt { color: var(--accent); font-weight: bold; }
+    #cmd {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+    aside {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      min-height: 0;
+    }
+    .pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      flex: 1;
+      border-bottom: 1px solid var(--border);
+    }
+    .pane:last-child { border-bottom: none; }
+    .pane h3 {
+      margin: 0;
+      padding: 8px 12px;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+    }
+    .pane-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 12px;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .file-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 3px 0;
+      border-bottom: 1px dashed #1d2636;
+    }
+    .file-row .meta { color: var(--muted); }
+    .ev-row {
+      padding: 3px 0;
+      border-bottom: 1px dashed #1d2636;
+    }
+    .ev-create { color: var(--green); }
+    .ev-write  { color: var(--accent); }
+    .ev-rename { color: var(--yellow); }
+    .ev-delete { color: var(--red); }
+    .ev-src { color: var(--purple); }
+    @media (max-width: 900px) {
+      body { grid-template-columns: 1fr; grid-template-rows: 1fr 240px; }
+      .main { border-right: none; border-bottom: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <div class="main">
+    <header>
+      <div><strong>Guil-OS Web v0.2</strong> · Tiny K Kernel · Evented VFS + IndexedDB</div>
+      <div class="badge" id="status">booting...</div>
+    </header>
+    <div id="terminal" tabindex="0" aria-label="Guil-OS Terminal"></div>
+    <div class="input-bar">
+      <span class="prompt">guil@web:~$</span>
+      <input id="cmd" type="text" placeholder="Type -help to list commands..." autocomplete="off" spellcheck="false" />
+    </div>
+  </div>
+
+  <aside>
+    <div class="pane">
+      <h3>File Table <span id="file-count">0</span></h3>
+      <div class="pane-body" id="file-table"></div>
+    </div>
+    <div class="pane">
+      <h3>FS Event Bus <span id="ev-count">0</span></h3>
+      <div class="pane-body" id="event-log"></div>
+    </div>
+  </aside>
+
+  <script>
+    (() => {
+      // --- Tiny K Kernel ---
+      const K = {
+        version: '0.2.0',
+        modules: new Map(),
+        register(name, mod) {
+          this.modules.set(name, mod);
+          return mod;
+        },
+        get(name) {
+          return this.modules.get(name);
+        },
+        list() {
+          return Array.from(this.modules.keys());
+        },
+        dispatch(line) {
+          const shell = this.get('shell');
+          if (shell) shell.exec(line);
+        }
+      };
+
+      // --- Screen Module (80-column display style, scrolling) ---
+      function createScreen(el) {
+        const lines = [];
+        function render() {
+          el.textContent = lines.join('\n');
+          el.scrollTop = el.scrollHeight;
+        }
+        function print(text = '') {
+          const parts = String(text).split('\n');
+          for (const p of parts) lines.push(p);
+          render();
+        }
+        function clear() {
+          lines.length = 0;
+          render();
+        }
+        return { print, clear, getLines: () => [...lines] };
+      }
+
+      // --- Keyboard Module (128-slot circular buffer) ---
+      function createKeyboard(capacity = 128) {
+        const buf = new Array(capacity);
+        let head = 0, tail = 0, count = 0;
+        function push(key) {
+          if (count === capacity) {
+            head = (head + 1) % capacity;
+            count--;
+          }
+          buf[tail] = key;
+          tail = (tail + 1) % capacity;
+          count++;
+        }
+        function pop() {
+          if (count === 0) return null;
+          const k = buf[head];
+          head = (head + 1) % capacity;
+          count--;
+          return k;
+        }
+        return { push, pop, size: () => count, capacity };
+      }
+
+      // --- Logical Timer Module (requested 10 ms / nominal 100 Hz) ---
+      function createTimer(intervalMs = 10) {
+        let ticks = 0;
+        let id = null;
+        function start() {
+          if (id) return;
+          id = setInterval(() => { ticks++; }, intervalMs);
+        }
+        function stop() {
+          if (id) clearInterval(id);
+          id = null;
+        }
+        return { start, stop, ticks: () => ticks, intervalMs };
+      }
+
+      // --- Evented FS Module ---
+      function createFs() {
+        const files = new Map(); // path -> { content, sector, version }
+        let nextSector = 1;
+
+        const listeners = {
+          create: new Set(),
+          write: new Set(),
+          delete: new Set(),
+          rename: new Set(),
+          '*': new Set()
+        };
+
+        function on(event, fn) {
+          const bucket = listeners[event];
+          if (!bucket) throw new Error(`Unknown fs event: ${event}`);
+          bucket.add(fn);
+          return () => bucket.delete(fn);
+        }
+
+        function emit(event, payload) {
+          const full = { type: event, ts: Date.now(), source: 'system', ...payload };
+          for (const fn of listeners[event]) fn(full);
+          for (const fn of listeners['*']) fn(full);
+        }
+
+        function normalize(path) {
+          const clean = ('/' + String(path || '').trim().replace(/^\/+/, '')).replace(/\/+/g, '/');
+          return clean === '/' ? '/root' : clean;
+        }
+
+        function create(rawPath, { source = 'shell', content = '' } = {}) {
+          const path = normalize(rawPath);
+          if (files.has(path)) return { ok: false, error: 'EEXIST' };
+          const entry = { content: String(content), sector: nextSector++, version: 1 };
+          files.set(path, entry);
+          emit('create', { path, sector: entry.sector, version: entry.version, source });
+          return { ok: true, path, entry };
+        }
+
+        function read(rawPath) {
+          const path = normalize(rawPath);
+          const entry = files.get(path);
+          if (!entry) return { ok: false, error: 'ENOENT' };
+          return { ok: true, path, entry };
+        }
+
+        function write(rawPath, content, { source = 'shell' } = {}) {
+          const path = normalize(rawPath);
+          const existing = files.get(path);
+          if (!existing) return create(path, { source, content });
+          existing.content = String(content);
+          existing.version += 1;
+          emit('write', {
+            path,
+            sector: existing.sector,
+            version: existing.version,
+            bytes: existing.content.length,
+            source
+          });
+          return { ok: true, path, entry: existing };
+        }
+
+        function rename(rawFrom, rawTo, { source = 'shell' } = {}) {
+          const from = normalize(rawFrom);
+          const to = normalize(rawTo);
+          const entry = files.get(from);
+          if (!entry) return { ok: false, error: 'ENOENT' };
+          if (from === to) return { ok: true, path: to, entry };
+          if (files.has(to)) return { ok: false, error: 'EEXIST' };
+          files.delete(from);
+          files.set(to, entry);
+          emit('rename', {
+            path: to,
+            from,
+            to,
+            sector: entry.sector,
+            version: entry.version,
+            source
+          });
+          return { ok: true, path: to, entry };
+        }
+
+        function rm(rawPath, { source = 'shell' } = {}) {
+          const path = normalize(rawPath);
+          const entry = files.get(path);
+          if (!entry) return { ok: false, error: 'ENOENT' };
+          files.delete(path);
+          emit('delete', { path, sector: entry.sector, source });
+          return { ok: true, path };
+        }
+
+        function snapshot() {
+          return Array.from(files.entries())
+            .map(([path, entry]) => ({ path, ...entry }))
+            .sort((a, b) => a.path.localeCompare(b.path));
+        }
+
+        function hydrate(entries = [], { source = 'idb' } = {}) {
+          files.clear();
+          let maxSector = 0;
+          for (const item of entries) {
+            const path = normalize(item.path);
+            const sector = Number(item.sector) || ++maxSector;
+            if (sector > maxSector) maxSector = sector;
+            const entry = {
+              content: String(item.content ?? ''),
+              sector,
+              version: Number(item.version) || 1
+            };
+            files.set(path, entry);
+            emit('create', { path, sector, version: entry.version, source });
+          }
+          nextSector = maxSector + 1;
+        }
+
+        function clearAll({ source = 'system' } = {}) {
+          for (const path of Array.from(files.keys())) {
+            rm(path, { source });
+          }
+          nextSector = 1;
+        }
+
+        return { on, create, read, write, rename, rm, snapshot, hydrate, clearAll };
+      }
+
+      // --- IndexedDB Persistence Subscriber ---
+      function attachIdbPersistence(fs, {
+        dbName = 'guil_os_vfs',
+        storeName = 'files',
+        debounceMs = 120
+      } = {}) {
+        let dbPromise = null;
+        const dirtyPaths = new Set();
+        const deletedPaths = new Set();
+        let timer = null;
+
+        function openDb() {
+          if (dbPromise) return dbPromise;
+          dbPromise = new Promise((resolve, reject) => {
+            const req = indexedDB.open(dbName, 1);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(storeName)) {
+                db.createObjectStore(storeName, { keyPath: 'path' });
+              }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          return dbPromise;
+        }
+
+        async function flush() {
+          timer = null;
+          if (!dirtyPaths.size && !deletedPaths.size) return;
+          const db = await openDb();
+          const tx = db.transaction(storeName, 'readwrite');
+          const store = tx.objectStore(storeName);
+          const snapMap = new Map(fs.snapshot().map((f) => [f.path, f]));
+
+          for (const path of dirtyPaths) {
+            const entry = snapMap.get(path);
+            if (entry) store.put(entry);
+          }
+          for (const path of deletedPaths) {
+            if (!snapMap.has(path)) store.delete(path);
+          }
+          dirtyPaths.clear();
+          deletedPaths.clear();
+
+          await new Promise((resolve, reject) => {
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+          });
+        }
+
+        function scheduleFlush() {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            flush().catch((err) => console.error('[guil-os idb]', err));
+          }, debounceMs);
+        }
+
+        const unsubscribe = fs.on('*', (ev) => {
+          if (ev.source === 'idb') return;
+          if (ev.type === 'delete') {
+            deletedPaths.add(ev.path);
+            dirtyPaths.delete(ev.path);
+          } else if (ev.type === 'rename') {
+            if (ev.from) {
+              deletedPaths.add(ev.from);
+              dirtyPaths.delete(ev.from);
+            }
+            if (ev.to) {
+              dirtyPaths.add(ev.to);
+              deletedPaths.delete(ev.to);
+            }
+          } else {
+            dirtyPaths.add(ev.path);
+            deletedPaths.delete(ev.path);
+          }
+          scheduleFlush();
+        });
+
+        async function loadAll() {
+          const db = await openDb();
+          const tx = db.transaction(storeName, 'readonly');
+          const store = tx.objectStore(storeName);
+          return new Promise((resolve, reject) => {
+            const req = store.getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => reject(req.error);
+          });
+        }
+
+        async function wipe() {
+          if (timer) clearTimeout(timer);
+          dirtyPaths.clear();
+          deletedPaths.clear();
+          const db = await openDb();
+          const tx = db.transaction(storeName, 'readwrite');
+          tx.objectStore(storeName).clear();
+          await new Promise((resolve, reject) => {
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+          });
+        }
+
+        return { loadAll, flush, wipe, dispose: () => { if (timer) clearTimeout(timer); unsubscribe(); } };
+      }
+
+
+
+
+		// --- Tiny built-in ZIP (STORE / uncompressed) helper — zero dependencies ---
+		const crcTable = (() => {
+		  const t = new Uint32Array(256);
+		  for (let i = 0; i < 256; i++) {
+			let c = i;
+			for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+			t[i] = c >>> 0;
+		  }
+		  return t;
+		})();
+
+		function crc32(bytes) {
+		  let c = 0xffffffff;
+		  for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+		  return (c ^ 0xffffffff) >>> 0;
+		}
+
+		function makeZip(entries) {
+		  // entries: [{ name: 'home/guillaume/hello.txt', data: Uint8Array }]
+		  const encoder = new TextEncoder();
+		  const localParts = [];
+		  const centralParts = [];
+		  let offset = 0;
+
+		  for (const { name, data } of entries) {
+			const nameBytes = encoder.encode(name.replace(/^\/+/, ''));
+			const crc = crc32(data);
+
+			// Local file header (30 bytes + name)
+			const lh = new DataView(new ArrayBuffer(30));
+			lh.setUint32(0, 0x04034b50, true);
+			lh.setUint16(4, 20, true);
+			lh.setUint16(6, 0, true);
+			lh.setUint16(8, 0, true); // STORE (no compression)
+			lh.setUint16(10, 0, true);
+			lh.setUint16(12, 0, true);
+			lh.setUint32(14, crc, true);
+			lh.setUint32(18, data.length, true);
+			lh.setUint32(22, data.length, true);
+			lh.setUint16(26, nameBytes.length, true);
+			lh.setUint16(28, 0, true);
+
+			localParts.push(new Uint8Array(lh.buffer), nameBytes, data);
+
+			// Central directory header (46 bytes + name)
+			const ch = new DataView(new ArrayBuffer(46));
+			ch.setUint32(0, 0x02014b50, true);
+			ch.setUint16(4, 20, true);
+			ch.setUint16(6, 20, true);
+			ch.setUint16(8, 0, true);
+			ch.setUint16(10, 0, true);
+			ch.setUint16(12, 0, true);
+			ch.setUint16(14, 0, true);
+			ch.setUint32(16, crc, true);
+			ch.setUint32(20, data.length, true);
+			ch.setUint32(24, data.length, true);
+			ch.setUint16(28, nameBytes.length, true);
+			ch.setUint16(30, 0, true);
+			ch.setUint16(32, 0, true);
+			ch.setUint16(34, 0, true);
+			ch.setUint16(36, 0, true);
+			ch.setUint32(38, 0, true);
+			ch.setUint32(42, offset, true);
+
+			centralParts.push(new Uint8Array(ch.buffer), nameBytes);
+			offset += 30 + nameBytes.length + data.length;
+		  }
+
+		  const cdSize = centralParts.reduce((s, p) => s + p.length, 0);
+		  const end = new DataView(new ArrayBuffer(22));
+		  end.setUint32(0, 0x06054b50, true);
+		  end.setUint16(4, 0, true);
+		  end.setUint16(6, 0, true);
+		  end.setUint16(8, entries.length, true);
+		  end.setUint16(10, entries.length, true);
+		  end.setUint32(12, cdSize, true);
+		  end.setUint32(16, offset, true);
+		  end.setUint16(20, 0, true);
+
+		  return new Blob([...localParts, ...centralParts, new Uint8Array(end.buffer)], {
+			type: 'application/zip'
+		  });
+		}
+
+		function triggerDownload(blob, filename) {
+		  const url = URL.createObjectURL(blob);
+		  const a = document.createElement('a');
+		  a.href = url;
+		  a.download = filename;
+		  document.body.appendChild(a);
+		  a.click();
+		  a.remove();
+		  setTimeout(() => URL.revokeObjectURL(url), 1000);
+		}
+
+
+      // --- Shell Module ---
+      function createShell(kernel, idb) {
+        const screen = kernel.get('screen');
+        const fs = kernel.get('fs');
+
+        function exec(rawLine) {
+          const line = rawLine.trim();
+          if (!line) return;
+          screen.print(`guil@web:~$ ${line}`);
+
+          const parts = line.split(/\s+/);
+          const cmd = parts[0];
+          const args = parts.slice(1);
+
+          switch (cmd) {
+            case '-help':
+              screen.print([
+                'Guil-OS Web v0.2 Commands:',
+                '  -help                Show help',
+                '  -mods                List registered modules',
+                '  -ls                  List dynamic file table',
+                '  -cat <name>          Read a file',
+                '  -crt <name>          Create an empty file',
+                '  -wrt <name> <text>   Write content to a file',
+                '  -mv <from> <to>      Rename / move a file',
+                '  -rm <name>           Delete a file',
+                '  -reset               Wipe IndexedDB & restore seed files',
+                '  -clear               Clear the terminal'
+              ].join('\n'));
+              break;
+
+            case '-mods':
+              screen.print(`Modules: ${kernel.list().join(', ')}`);
+              break;
+
+            case '-ls': {
+              const items = fs.snapshot();
+              if (!items.length) {
+                screen.print('(empty filesystem)');
+                break;
+              }
+              screen.print('NAME                     | SECTOR | VER | BYTES');
+              screen.print('-------------------------+--------+-----+------');
+              for (const f of items) {
+                const name = f.path.padEnd(24).slice(0, 24);
+                const sec = String(f.sector).padStart(6);
+                const ver = String(f.version).padStart(3);
+                const bytes = String(f.content.length).padStart(5);
+                screen.print(`${name} | ${sec} | ${ver} | ${bytes}`);
+              }
+              break;
+            }
+
+            case '-cat': {
+              if (!args[0]) return screen.print('Usage: -cat <name>');
+              const res = fs.read(args[0]);
+              if (!res.ok) return screen.print(`Error: ${res.error} (${args[0]})`);
+              screen.print(res.entry.content || '(empty)');
+              break;
+            }
+
+            case '-crt': {
+              if (!args[0]) return screen.print('Usage: -crt <name>');
+              const res = fs.create(args[0], { source: 'shell' });
+              if (!res.ok) return screen.print(`Error: ${res.error} (${args[0]})`);
+              screen.print(`Created ${res.path} [sector ${res.entry.sector}]`);
+              break;
+            }
+
+            case '-wrt': {
+              if (args.length < 2) return screen.print('Usage: -wrt <name> <text>');
+              const content = rawLine.trim().split(/\s+/).slice(2).join(' ');
+              const res = fs.write(args[0], content, { source: 'shell' });
+              screen.print(`Wrote ${res.entry.content.length} bytes to ${res.path} [v${res.entry.version}]`);
+              break;
+            }
+
+            case '-mv': {
+              if (args.length < 2) return screen.print('Usage: -mv <from> <to>');
+              const res = fs.rename(args[0], args[1], { source: 'shell' });
+              if (!res.ok) return screen.print(`Error: ${res.error}`);
+              screen.print(`Renamed ${args[0]} -> ${res.path}`);
+              break;
+            }
+
+            case '-rm': {
+              if (!args[0]) return screen.print('Usage: -rm <name>');
+              const res = fs.rm(args[0], { source: 'shell' });
+              if (!res.ok) return screen.print(`Error: ${res.error} (${args[0]})`);
+              screen.print(`Deleted ${res.path}`);
+              break;
+            }
+
+            case '-reset':
+              idb.wipe().then(() => {
+                fs.clearAll({ source: 'system' });
+                seedDefaults(fs);
+                screen.print('IndexedDB wiped and default files restored.');
+              });
+              break;
+
+            case '-clear':
+              screen.clear();
+              break;
+              
+            case '-export': {
+			  const target = (args[0] || '').trim();
+			  if (!target) {
+				return screen.print('Usage: -export <file | folder | all>');
+			  }
+
+			  const enc = new TextEncoder();
+
+			  // 1. Export whole VFS as .zip
+			  if (target === 'all' || target === '/') {
+				const items = fs.snapshot();
+				if (!items.length) return screen.print('Nothing to export (filesystem is empty).');
+				const blob = makeZip(items.map(f => ({ name: f.path, data: enc.encode(f.content) })));
+				triggerDownload(blob, 'guil-os-fs.zip');
+				return screen.print(`Exported ${items.length} file(s) -> guil-os-fs.zip`);
+			  }
+
+			  const norm = ('/' + target.replace(/^\/+/, '')).replace(/\/+/g, '/').replace(/\/$/, '');
+
+			  // 2. Exact single-file export
+			  const single = fs.read(norm);
+			  if (single.ok) {
+				const filename = norm.split('/').pop() || 'file.txt';
+				const blob = new Blob([single.entry.content], { type: 'text/plain;charset=utf-8' });
+				triggerDownload(blob, filename);
+				return screen.print(`Exported file ${norm} -> ${filename}`);
+			  }
+
+			  // 3. Folder export (all files under prefix)
+			  const prefix = norm + '/';
+			  const folderItems = fs.snapshot().filter(f => f.path.startsWith(prefix));
+			  if (folderItems.length) {
+				const folderName = norm.split('/').pop() || 'folder';
+				const blob = makeZip(folderItems.map(f => ({
+				  name: f.path.slice(prefix.length),
+				  data: enc.encode(f.content)
+				})));
+				triggerDownload(blob, `${folderName}.zip`);
+				return screen.print(`Exported folder ${norm} (${folderItems.length} file(s)) -> ${folderName}.zip`);
+			  }
+
+			  screen.print(`Error: ENOENT (${norm})`);
+			  break;
+			}
+
+            default:
+              screen.print(`Unknown command: ${cmd}. Type -help.`);
+          }
+        }
+
+        return { exec };
+      }
+
+      function seedDefaults(fs) {
+        fs.create('/readme.txt', {
+          source: 'system',
+          content: 'Guil-OS Web v0.2 — Evented VFS + IndexedDB persistence.'
+        });
+        fs.create('/home/guillaume/hello.txt', {
+          source: 'system',
+          content: 'Try -wrt, -mv, -rm, then reload the page!'
+        });
+      }
+      
+      // --- UI Subscribers (zero polling!) ---
+      const fileTableEl = document.getElementById('file-table');
+      const fileCountEl = document.getElementById('file-count');
+      const evLogEl = document.getElementById('event-log');
+      const evCountEl = document.getElementById('ev-count');
+      const statusEl = document.getElementById('status');
+      let evCount = 0;
+
+      function renderFileTable(fs) {
+        const items = fs.snapshot();
+        fileCountEl.textContent = String(items.length);
+        fileTableEl.innerHTML = '';
+        for (const f of items) {
+          const row = document.createElement('div');
+          row.className = 'file-row';
+          row.innerHTML = `<span>${f.path}</span><span class="meta">s${f.sector} · v${f.version}</span>`;
+          fileTableEl.appendChild(row);
+        }
+      }
+
+      function logEvent(ev) {
+        evCount++;
+        evCountEl.textContent = String(evCount);
+        const row = document.createElement('div');
+        row.className = 'ev-row';
+        const detail = ev.type === 'rename' ? `${ev.from} → ${ev.to}` : ev.path;
+        row.innerHTML = `<span class="ev-${ev.type}">${ev.type}</span> ${detail} <span class="ev-src">[${ev.source}]</span>`;
+        evLogEl.prepend(row);
+        if (evLogEl.children.length > 60) evLogEl.lastChild.remove();
+      }
+
+      // --- Boot Sequence ---
+      async function boot() {
+        const termEl = document.getElementById('terminal');
+        const cmdEl = document.getElementById('cmd');
+
+        const screen = K.register('screen', createScreen(termEl));
+        const keyboard = K.register('keyboard', createKeyboard(128));
+        const timer = K.register('timer', createTimer(10));
+        const fs = K.register('fs', createFs());
+
+        const idb = attachIdbPersistence(fs);
+        const shell = K.register('shell', createShell(K, idb));
+
+        // Subscribe UI views to fs events (debounced redraw for file table)
+        let pendingRender = false;
+        fs.on('*', (ev) => {
+          logEvent(ev);
+          if (!pendingRender) {
+            pendingRender = true;
+            requestAnimationFrame(() => {
+              pendingRender = false;
+              renderFileTable(fs);
+            });
+          }
+        });
+
+        timer.start();
+
+        // Hydrate from IndexedDB or seed fresh
+        try {
+          const saved = await idb.loadAll();
+          if (saved.length) {
+            fs.hydrate(saved, { source: 'idb' });
+            statusEl.textContent = 'IndexedDB hydrated';
+          } else {
+            seedDefaults(fs);
+            statusEl.textContent = 'IndexedDB ready (seeded)';
+          }
+        } catch (err) {
+          seedDefaults(fs);
+          statusEl.textContent = 'memory-only fallback';
+          screen.print(`[warn] IndexedDB unavailable: ${err.message}`);
+        }
+
+        renderFileTable(fs);
+        screen.print('Guil-OS Web v0.2 booted.');
+        screen.print('Type -help for commands.');
+
+        // Command history + circular keyboard buffer
+        const history = [];
+        let histIdx = -1;
+
+        cmdEl.addEventListener('keydown', (e) => {
+          keyboard.push(e.key);
+          if (e.key === 'Enter') {
+            const val = cmdEl.value;
+            cmdEl.value = '';
+            if (val.trim()) {
+              history.push(val);
+              histIdx = history.length;
+            }
+            K.dispatch(val);
+          } else if (e.key === 'ArrowUp') {
+            if (histIdx > 0) {
+              histIdx--;
+              cmdEl.value = history[histIdx];
+            }
+            e.preventDefault();
+          } else if (e.key === 'ArrowDown') {
+            if (histIdx < history.length - 1) {
+              histIdx++;
+              cmdEl.value = history[histIdx];
+            } else {
+              histIdx = history.length;
+              cmdEl.value = '';
+            }
+            e.preventDefault();
+          }
+        });
+
+        termEl.addEventListener('click', () => cmdEl.focus());
+        cmdEl.focus();
+      }
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

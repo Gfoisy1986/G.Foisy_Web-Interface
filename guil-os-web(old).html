@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Guil-OS Web - EXT2 Prototype</title>
+<style>:root{color-scheme:dark}body{margin:0;background:#0b0d0c;color:#c8d0cc;font:14px ui-monospace,Consolas,monospace;padding:12px}h1{font-size:18px;color:#7ee2a8}p{color:#9aa8a0}#screen{white-space:pre-wrap;overflow:auto;height:65vh;border:1px solid #334239;padding:12px;background:#101712}form{display:flex;gap:6px;margin:10px 0}input{flex:1;min-width:0;background:#17211c;color:white;border:1px solid #56725f;padding:10px;font:inherit}button{background:#254633;color:#e8fcef;border:1px solid #629973;padding:10px;cursor:pointer}code{color:#9cdbb4}</style></head>
+<body><h1>Guil-OS Web | EXT2 RAM prototype v0.1</h1><p>EXT2 rev 0 · 1 MiB · blocs 1024 octets · 128 inodes · racine seulement · volatile. Export .img volontaire.</p><pre id="screen"></pre><form id="form"><input id="line" autocomplete="off" aria-label="Commande" placeholder="-help" autofocus><button>Exécuter</button></form><button id="export" type="button">Exporter image EXT2 (.img)</button>
+<script>
+'use strict';
+const K={mods:{},cmds:{},register(m){this.mods[m.name]=m;Object.assign(this.cmds,m.cmds||{});},boot(){for(const m of Object.values(this.mods))if(m.init)m.init(this);}};
+const screen=document.getElementById('screen');
+const log=s=>{screen.textContent+=s+'\n';screen.scrollTop=screen.scrollHeight;};
+class Ext2 {
+ constructor(){this.B=1024;this.N=1024;this.IN=128;this.buf=new ArrayBuffer(this.B*this.N);this.bytes=new Uint8Array(this.buf);this.dv=new DataView(this.buf);this.encoder=new TextEncoder();this.decoder=new TextDecoder();this.format();}
+ u16(p,v){this.dv.setUint16(p,v,true)}u32(p,v){this.dv.setUint32(p,v>>>0,true)}r16(p){return this.dv.getUint16(p,true)}r32(p){return this.dv.getUint32(p,true)}
+ // For 1KiB blocks, block group 0 covers blocks 1..1023; block 0 is boot padding.
+ bitOffsetBlock(b){return b-1} getBit(offset,j){return !!(this.bytes[offset+(j>>3)]&(1<<(j&7)))} setBit(offset,j,set){let p=offset+(j>>3),m=1<<(j&7);this.bytes[p]=set?(this.bytes[p]|m):(this.bytes[p]&~m)}
+ sb32(off,v){this.u32(1024+off,v)}sb16(off,v){this.u16(1024+off,v)}
+ countBlocks(delta){this.sb32(12,this.r32(1036)+delta);this.u16(2048+12,this.r16(2048+12)+delta)}
+ countInodes(delta){this.sb32(16,this.r32(1040)+delta);this.u16(2048+14,this.r16(2048+14)+delta)}
+ inodeOff(n){return 5*1024+(n-1)*128}
+ format(){
+  this.sb32(0,this.IN);this.sb32(4,this.N);this.sb32(8,0);this.sb32(12,1002);this.sb32(16,118);
+  this.sb32(20,1);this.sb32(24,0);this.sb32(28,0);this.sb32(32,1023);this.sb32(36,1023);this.sb32(40,this.IN);
+  this.sb32(44,0);this.sb32(48,Math.floor(Date.now()/1000));this.sb16(52,0);this.sb16(54,0xffff);
+  this.sb16(56,0xEF53);this.sb16(58,1);this.sb16(60,1);this.sb16(62,0);
+  this.sb32(64,Math.floor(Date.now()/1000));this.sb32(68,0);this.sb32(72,0);this.sb32(76,0);
+  this.sb32(84,11);this.sb16(88,128);
+  // group descriptor: bitmap block 3, inode bitmap block 4, inode table blocks 5..20
+  this.u32(2048,3);this.u32(2052,4);this.u32(2056,5);this.u16(2060,1002);this.u16(2062,118);this.u16(2064,1);
+  // bits 0..20 represent reserved filesystem blocks 1..21
+  for(let b=1;b<=21;b++)this.setBit(3*1024,b-1,true);
+  this.setBit(3*1024,1023,true); // outside this block group's valid range
+  for(let ino=1;ino<=10;ino++)this.setBit(4*1024,ino-1,true);
+  this.setInode(2,0x41ed,1024,[21],2);
+  this.writeDirectory([{name:'.',ino:2},{name:'..',ino:2}]);
+ }
+ setInode(n,mode,size,blocks,links){let p=this.inodeOff(n);this.bytes.fill(0,p,p+128);let now=Math.floor(Date.now()/1000);
+  this.u16(p,mode);this.u32(p+4,size);this.u32(p+8,now);this.u32(p+12,now);this.u32(p+16,now);this.u16(p+26,links);
+  this.u32(p+28,blocks.length*2);blocks.forEach((b,i)=>this.u32(p+40+4*i,b));
+ }
+ inode(n){let p=this.inodeOff(n);return {n,mode:this.r16(p),size:this.r32(p+4),blocks:Array.from({length:12},(_,i)=>this.r32(p+40+4*i)).filter(Boolean)}}
+ entries(){const base=21*1024,items=[];let p=base;while(p<base+1024){let ino=this.r32(p),len=this.r16(p+4),nlen=this.r16(p+6);if(!len||len%4||p+len>base+1024)throw Error('Corrupt directory');if(ino){const name=this.decoder.decode(this.bytes.subarray(p+8,p+8+nlen));items.push({ino,name});}p+=len;}return items;}
+ writeDirectory(entries){const base=21*1024;let encoded=entries.map(e=>({...e,raw:this.encoder.encode(e.name)})),needed=encoded.reduce((s,e)=>s+((8+e.raw.length+3)&~3),0);if(needed>1024)throw Error('Directory full');
+ this.bytes.fill(0,base,base+1024);let p=base;encoded.forEach((e,i)=>{let min=(8+e.raw.length+3)&~3;let len=i===encoded.length-1?base+1024-p:min;this.u32(p,e.ino);this.u16(p+4,len);this.u16(p+6,e.raw.length);this.bytes.set(e.raw,p+8);p+=len;});}
+ lookup(name){return this.entries().find(e=>e.name===name)}
+ allocInode(){for(let n=11;n<=this.IN;n++){if(!this.getBit(4096,n-1)){this.setBit(4096,n-1,true);this.countInodes(-1);return n;}}throw Error('No free inodes')}
+ freeInode(n){let p=this.inodeOff(n);this.bytes.fill(0,p,p+128);this.setBit(4096,n-1,false);this.countInodes(1)}
+ allocBlock(){for(let b=22;b<this.N;b++)if(!this.getBit(3072,b-1)){this.setBit(3072,b-1,true);this.countBlocks(-1);this.bytes.fill(0,b*1024,(b+1)*1024);return b;}throw Error('No free blocks')}
+ freeBlock(b){this.setBit(3072,b-1,false);this.countBlocks(1);this.bytes.fill(0,b*1024,(b+1)*1024)}
+ validateName(name){if(!name||name==='.'||name==='..'||name.includes('/')||this.encoder.encode(name).length>255)throw Error('Invalid filename')}
+ create(name){this.validateName(name);if(this.lookup(name))throw Error('Already exists');let es=this.entries();let id=this.allocInode();try{this.writeDirectory([...es,{ino:id,name}]);this.setInode(id,0x81a4,0,[],1);}catch(e){this.freeInode(id);throw e;}}
+ write(name,text){let e=this.lookup(name);if(!e)throw Error('File not found');if(e.ino<11)throw Error('Not a regular file');const data=this.encoder.encode(text);if(data.length>12*1024)throw Error('Max direct-block file size: 12288 bytes');let old=this.inode(e.ino).blocks;
+ // Preallocate additional blocks before modifying existing data.
+ let blocks=old.slice();try{while(blocks.length<Math.ceil(data.length/1024))blocks.push(this.allocBlock());}catch(err){blocks.slice(old.length).forEach(b=>this.freeBlock(b));throw err;}
+ while(blocks.length>Math.ceil(data.length/1024))this.freeBlock(blocks.pop());
+ blocks.forEach((b,i)=>{this.bytes.fill(0,b*1024,(b+1)*1024);this.bytes.set(data.subarray(i*1024,(i+1)*1024),b*1024)});
+ this.setInode(e.ino,0x81a4,data.length,blocks,1);
+ }
+ read(name){let e=this.lookup(name);if(!e)throw Error('File not found');let inode=this.inode(e.ino),out=new Uint8Array(inode.size);inode.blocks.forEach((b,i)=>out.set(this.bytes.subarray(b*1024,b*1024+Math.min(1024,out.length-i*1024)),i*1024));return this.decoder.decode(out)}
+ remove(name){let e=this.lookup(name);if(!e)throw Error('File not found');if(e.ino<=10)throw Error('Protected');let old=this.inode(e.ino);this.writeDirectory(this.entries().filter(x=>x.name!==name));old.blocks.forEach(b=>this.freeBlock(b));this.freeInode(e.ino);}
+ stats(){return `EXT2 magic: 0x${this.r16(1024+56).toString(16)} | bloc:1024 B | blocs libres:${this.r32(1036)} | inodes libres:${this.r32(1040)} | volume:${this.buf.byteLength} octets`}
+}
+K.register({name:'ext2',init(K){K.fs=new Ext2()},cmds:{
+ '-help':()=>log('Commandes: -help -mods -ls -cat nom -crt nom -wrt nom texte -rm nom -stat -clear -export'),
+ '-mods':()=>log(Object.keys(K.mods).join(', ')),
+ '-ls':()=>log(K.fs.entries().map(e=>`${e.name.padEnd(18)} inode=${e.ino} taille=${K.fs.inode(e.ino).size}`).join('\n')),
+ '-cat':a=>log(K.fs.read(a[0])),
+ '-crt':a=>{K.fs.create(a[0]);log('Créé: '+a[0])},
+ '-wrt':a=>{if(a.length<2)throw Error('Usage: -wrt nom texte');K.fs.write(a[0],a.slice(1).join(' '));log('Écrit: '+a[0])},
+ '-rm':a=>{K.fs.remove(a[0]);log('Supprimé: '+a[0])},
+ '-stat':()=>log(K.fs.stats()),'-clear':()=>{screen.textContent=''},'-export':()=>exportImage()
+}});
+function exportImage(){const blob=new Blob([K.fs.buf],{type:'application/octet-stream'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='guil-os-ext2.img';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);log('Image EXT2 exportée (sans table de partitions).')}
+const form=document.getElementById('form'),input=document.getElementById('line');form.addEventListener('submit',e=>{e.preventDefault();const line=input.value.trim();input.value='';if(!line)return;log('ADMIN @ Guil-OS: '+line);const [cmd,...args]=line.split(/\s+/);try{if(!K.cmds[cmd])throw Error('Unknown command');K.cmds[cmd](args)}catch(err){log('Erreur: '+err.message)}input.focus()});document.getElementById('export').addEventListener('click',exportImage);
+K.boot();K.fs.create('hello');K.fs.write('hello','Bonjour depuis EXT2 en RAM!');log('Guil-OS Web EXT2 démarré. Tape -help.');log(K.fs.stats());
+</script></body></html>
